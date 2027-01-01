@@ -62,22 +62,23 @@ def test_copy_sampling_mask_rejects_invalid_csr(mask, num_tokens, message):
 
 def test_filter_engine_config_preserves_supported_replay_flag():
     filtered, invalid = _filter_engine_config(
-        {"dtype": "bfloat16", "enable_return_sampling_mask": True, "unknown": 1},
-        {"dtype", "enable_return_sampling_mask"},
+        {"dtype": "bfloat16", "logprobs_mode": "raw_logprobs", "unknown": 1},
+        {"dtype", "return_sampling_mask", "logprobs_mode"},
         enable_sampling_replay=True,
     )
 
-    assert filtered == {"dtype": "bfloat16", "enable_return_sampling_mask": True}
+    assert filtered == {"dtype": "bfloat16", "return_sampling_mask": True, "logprobs_mode": "processed_logprobs"}
     assert invalid == {"unknown"}
 
 
-def test_filter_engine_config_fails_fast_for_incompatible_vllm():
+@pytest.mark.parametrize("supported", ["return_sampling_mask", "logprobs_mode"])
+def test_filter_engine_config_fails_fast_for_incompatible_vllm(supported):
     with pytest.raises(
-        RuntimeError, match="AsyncEngineArgs accepts enable_return_sampling_mask"
+        RuntimeError, match="AsyncEngineArgs accepts return_sampling_mask"
     ):
         _filter_engine_config(
-            {"dtype": "bfloat16", "enable_return_sampling_mask": True},
-            {"dtype"},
+            {"dtype": "bfloat16", "return_sampling_mask": True},
+            {"dtype", supported},
             enable_sampling_replay=True,
         )
 
@@ -95,3 +96,45 @@ def test_replay_forces_final_only_output_kind(monkeypatch):
     assert params.output_kind == "unchanged"
     _set_sampling_replay_output_kind(params, enable_sampling_replay=True)
     assert params.output_kind is request_output_kind.FINAL_ONLY
+
+
+def test_native_json_replay_request_and_result(monkeypatch):
+    import asyncio
+
+    from twinkle.sampler.vllm_sampler.vllm_engine import VLLMEngine
+
+    class Params(SimpleNamespace):
+        stop = None
+
+    monkeypatch.setitem(sys.modules, 'vllm', SimpleNamespace(SamplingParams=Params))
+    monkeypatch.setitem(sys.modules, 'vllm.inputs', SimpleNamespace(TextPrompt=dict, TokensPrompt=dict))
+    monkeypatch.setitem(sys.modules, 'vllm.sampling_params', SimpleNamespace(
+        StructuredOutputsParams=SimpleNamespace, RequestOutputKind=SimpleNamespace(FINAL_ONLY='final')))
+    engine = object.__new__(VLLMEngine)
+    engine.enable_sampling_replay = True
+    engine.replay_json_schema = '{"type":"integer"}'
+    engine.replay_temperature = 0.8
+    engine._synced_lora_request = None
+    engine._check_delta_availability = lambda: None
+
+    async def generate(sampling_params, **kwargs):
+        assert sampling_params.structured_outputs.json == engine.replay_json_schema
+        assert sampling_params.output_kind == 'final'
+        assert sampling_params.logprobs == 0
+        output = SimpleNamespace(token_ids=[2], finish_reason='stop', logprobs=[{2: SimpleNamespace(logprob=0.)}],
+                                 sampling_mask=SimpleNamespace(token_ids=[[2]]))
+        yield SimpleNamespace(outputs=[output], prompt_token_ids=[1])
+
+    engine.engine = SimpleNamespace(generate=generate)
+    params = dict(top_k=2, logprobs=1, temperature=0.8)
+    seq, = asyncio.run(engine.sample([1], params)).sequences
+    assert seq.sampling_masks == SamplingMask(token_ids=[2], offsets=[0, 1])
+    assert seq.logprobs == [[(2, 0.)]]
+    with pytest.raises(ValueError, match='temperature'):
+        asyncio.run(engine.sample([1], dict(params, temperature=0.5)))
+    with pytest.raises(ValueError, match='conflicts'):
+        asyncio.run(engine.sample([1], params, structured_outputs=object()))
+
+
+def test_disabled_replay_keeps_native_defaults():
+    assert _filter_engine_config({'dtype': 'auto'}, {'dtype'}, False) == ({'dtype': 'auto'}, set())
