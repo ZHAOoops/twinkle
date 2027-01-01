@@ -1018,7 +1018,7 @@ class TrainableModel(ABC):
             for k in inputs)
 
     @staticmethod
-    def _rollout_features(inputs, kwargs: Dict[str, Any], *, lift: bool) -> tuple:
+    def _rollout_features(inputs, kwargs: Dict[str, Any], *, lift: bool, lift_sampling_masks: bool = False) -> tuple:
         """Split rollout trajectories into model features and the loss's columns.
 
         Only features go to the processor; with ``lift``, trajectory columns fill the loss kwargs
@@ -1028,10 +1028,12 @@ class TrainableModel(ABC):
         rows = inputs if isinstance(inputs, list) else [inputs]
         if not rows or not isinstance(rows[0], dict) or 'response_token_ids' not in rows[0]:
             return inputs, kwargs
-        if lift:
+        # Scorers need support sets, but must not inherit the policy's advantages or other targets.
+        if lift or lift_sampling_masks:
             from twinkle.utils.torch_utils import values_agree
             kwargs = dict(kwargs)
-            for field in _LIFTED_TRAJECTORY_FIELDS:
+            fields = _LIFTED_TRAJECTORY_FIELDS if lift else ('sampling_masks', )
+            for field in fields:
                 row_values = [row.get(field) for row in rows]
                 if field == 'truncated':
                     # an untruncated episode carries False and a row without the fact trains
@@ -1047,6 +1049,16 @@ class TrainableModel(ABC):
                     # values; a silent override would mask a stale parallel list.
                     raise ValueError(f'kwarg {field!r} is also set on the trajectories and disagrees; '
                                      'pass one of them, not two different values')
+        if lift_sampling_masks and kwargs.get('sampling_masks') is not None:
+            from twinkle.data_format.trajectory import assert_response_frame
+            masks = kwargs['sampling_masks']
+            if len(masks) != len(rows):
+                raise ValueError('sampling_masks must contain one mask per trajectory')
+            # Validate before packing: two incorrect widths can add up to the correct total.
+            for row, mask in zip(rows, masks):
+                if mask is None:
+                    raise ValueError('sampling mask is missing for a trajectory')
+                assert_response_frame(dict(row, sampling_masks=mask), 'sampling_masks')
         # The processor's model view is the text whitelist PLUS the family payload its template
         # staged (decision_meta, target_probs, ...); the text whitelist alone would drop that
         # payload here, before collate can read it, and the readout then sees no meta at all.
