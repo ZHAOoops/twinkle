@@ -1559,6 +1559,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs:
                 adapter_name: Lora adapter name.
                 disable_lora: If True, disable LoRA and use base model for inference.
+                enable_sampling_replay: Require per-token sampling_masks for causal logps even
+                    on an independent reference without a replay loss. Trajectory masks also
+                    activate replay automatically. Use the rollout temperature for every scorer.
+                    Replay uses materialized logits even when fused_log_probs is configured.
                 micro_batch_size: Maximum samples per local micro-batch (fixed-count slicing).
                 dynamic_batching: Pack samples under max_tokens_per_micro_batch.
                 max_tokens_per_micro_batch: Token budget required for dynamic batching.
@@ -1596,7 +1600,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
         response_rows = self._capture_response_rows(inputs)
-        inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False)
+        causal = kwargs.get('task', 'causal_lm') == 'causal_lm'
+        inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False, lift_sampling_masks=causal)
+        # Decide before slicing. A micro-batch containing only missing masks must never
+        # silently switch to full-vocabulary scoring on an independent reference.
+        if causal and kwargs.get('sampling_masks') is not None:
+            kwargs['enable_sampling_replay'] = True
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
             kwargs['_response_rows'] = response_rows
@@ -1713,7 +1722,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             processor: InputProcessor = optimizer_config.processor
             assert isinstance(processor, InputProcessor), 'Set InputProcessor correctly before forwarding'
             loss_instance = optimizer_config.get_loss(loss_key)
-            enable_sampling_replay = getattr(loss_instance, 'enable_sampling_replay', False)
+            require_replay = kwargs.pop('enable_sampling_replay', False)
+            enable_sampling_replay = require_replay or getattr(loss_instance, 'enable_sampling_replay', False)
             if enable_sampling_replay:
                 if sampling_masks is None:
                     raise ValueError('sampling_masks are required when sampling replay is enabled')
